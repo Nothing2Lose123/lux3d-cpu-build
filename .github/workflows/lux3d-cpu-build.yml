@@ -1,0 +1,243 @@
+name: Lux3D corrected CPU build (c629760)
+
+'on':
+  workflow_dispatch:
+    inputs:
+      confirm_build:
+        description: "Start the public CPU-only build (no model, no inference)"
+        required: true
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: lux3d-c629760-cpu
+  cancel-in-progress: false
+
+jobs:
+  cpu-build:
+    if: ${{ github.event.repository.private == false && inputs.confirm_build }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      LUX3D_COMMIT: c6297606eb68344d2cd1eaf01804b06e6deea7dd
+      CANDLE_COMMIT: be7d97eedce095de25ec9f9968bc66648ed41887
+      RUST_VERSION: '1.100.1'
+      BUILD_TARGET: x86_64-unknown-linux-gnu
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      RUSTFLAGS: '-C target-cpu=x86-64'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      GIT_TERMINAL_PROMPT: '0'
+      HF_HUB_OFFLINE: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch only the pinned public upstream source
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          mkdir -p "$RUNNER_TEMP/lux3d-source" "$RUNNER_TEMP/lux3d-package" "$RUNNER_TEMP/lux3d-output"
+          cd "$RUNNER_TEMP/lux3d-source"
+          git init -q
+          git remote add origin https://github.com/FerrisMind/Lux3D.git
+          git -c credential.helper= fetch --no-tags --depth=1 origin "$LUX3D_COMMIT"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$LUX3D_COMMIT"
+          git diff --exit-code HEAD
+          python3 - <<'PY'
+          import os, pathlib, tomllib
+          root = tomllib.loads(pathlib.Path("Cargo.toml").read_text())
+          lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text())
+          assert lock["version"] == 4
+          for name in ("candle-core", "candle-nn", "candle-transformers"):
+              dep = root["workspace"]["dependencies"][name]
+              assert dep["git"] == "https://github.com/FerrisMind/candle"
+              assert dep["rev"] == os.environ["CANDLE_COMMIT"]
+              expected = f'git+{dep["git"]}?rev={dep["rev"]}#{dep["rev"]}'
+              assert any(p["name"] == name and p.get("source") == expected for p in lock["package"])
+          for name in ("lux3d-cli", "lux3d-core"):
+              manifest = tomllib.loads(pathlib.Path(f"crates/{name}/Cargo.toml").read_text())
+              assert manifest["package"]["name"] == name
+              assert manifest["features"]["default"] == []
+          code = pathlib.Path("crates/lux3d-core/src/runtime/nn_blocks.rs").read_text()
+          assert "vb.dtype() == DType::F16" in code
+          assert "LinearInner::DenseF16" in code
+          assert "QMatMul::from_qtensor(qt)" in code
+          print("Pinned manifests, lockfile and dtype-path markers verified.")
+          PY
+          sha256sum Cargo.lock > "$RUNNER_TEMP/lux3d-package/CARGO_LOCK_SHA256.txt"
+          cp Cargo.lock "$RUNNER_TEMP/lux3d-package/Cargo.lock"
+          cp LICENSE "$RUNNER_TEMP/lux3d-package/LICENSE-Lux3D"
+          if [[ -f NOTICE ]]; then cp NOTICE "$RUNNER_TEMP/lux3d-package/NOTICE-Lux3D"; fi
+
+      - name: Prepare pinned Rust and record build environment
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup target add "$BUILD_TARGET" --toolchain "$RUST_VERSION"
+          for tool in gcc g++ readelf strip ldd python3 tar gzip sha256sum; do
+            command -v "$tool" >/dev/null
+          done
+          # Dedicated dependency/build cache; no user or project files.
+          echo "CARGO_HOME=$RUNNER_TEMP/lux3d-cargo" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/lux3d-target" >> "$GITHUB_ENV"
+          {
+            echo "upstream=https://github.com/FerrisMind/Lux3D"
+            echo "lux3d_commit=$LUX3D_COMMIT"
+            echo "candle_commit=$CANDLE_COMMIT"
+            echo "runner=$RUNNER_OS/$RUNNER_ARCH"
+            echo "runner_image=${ImageOS:-unknown}/${ImageVersion:-unknown}"
+            echo "workflow_commit=$GITHUB_SHA"
+            echo "workflow_run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+            echo "utc=$(date -u +%FT%TZ)"
+            uname -smr
+            cat /etc/os-release
+            getconf GNU_LIBC_VERSION
+            rustup run "$RUST_VERSION" rustc -vV
+            rustup run "$RUST_VERSION" cargo --version
+            gcc --version
+            g++ --version
+            ld --version
+            df -h "$RUNNER_TEMP"
+            free -m
+            echo "RUSTFLAGS=$RUSTFLAGS"
+            echo "CARGO_PROFILE_RELEASE_LTO=$CARGO_PROFILE_RELEASE_LTO"
+            echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$CARGO_PROFILE_RELEASE_CODEGEN_UNITS"
+            echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=$CARGO_PROFILE_RELEASE_OPT_LEVEL"
+            echo "CARGO_PROFILE_RELEASE_DEBUG=$CARGO_PROFILE_RELEASE_DEBUG"
+            echo "CARGO_INCREMENTAL=$CARGO_INCREMENTAL"
+            echo "build=cargo build --locked --release --no-default-features --target $BUILD_TARGET -p lux3d-cli --bin lux3d-cli --jobs 2"
+          } > "$RUNNER_TEMP/lux3d-package/BUILD_PROVENANCE.txt"
+
+      - name: Build CPU CLI only (locked dependencies)
+        working-directory: ${{ runner.temp }}/lux3d-source
+        run: |
+          set -euo pipefail
+          rustup run "$RUST_VERSION" cargo build --locked --release \
+            --no-default-features --target "$BUILD_TARGET" \
+            -p lux3d-cli --bin lux3d-cli --jobs 2
+          git diff --exit-code HEAD
+          sha256sum -c "$RUNNER_TEMP/lux3d-package/CARGO_LOCK_SHA256.txt"
+          rustup run "$RUST_VERSION" cargo tree --locked --offline \
+            --target "$BUILD_TARGET" -p lux3d-cli --no-default-features \
+            --edges normal,build --format '{p} [{l}]' \
+            > "$RUNNER_TEMP/lux3d-package/DEPENDENCY_TREE.txt"
+
+      - name: Validate binary and package provenance (no inference)
+        working-directory: ${{ runner.temp }}/lux3d-source
+        run: |
+          set -euo pipefail
+          pkg="$RUNNER_TEMP/lux3d-package"
+          dest="$RUNNER_TEMP/lux3d-output"
+          bin="$CARGO_TARGET_DIR/$BUILD_TARGET/release/lux3d-cli"
+          test -s "$bin"
+          install -m 0755 "$bin" "$pkg/lux3d-cli"
+          strip --strip-debug "$pkg/lux3d-cli"
+          readelf -h "$pkg/lux3d-cli" > "$pkg/ELF_HEADER.txt"
+          readelf -d "$pkg/lux3d-cli" > "$pkg/ELF_DYNAMIC.txt"
+          readelf -V "$pkg/lux3d-cli" > "$pkg/ELF_VERSIONS.txt"
+          readelf -l "$pkg/lux3d-cli" > "$pkg/ELF_PROGRAM_HEADERS.txt"
+          grep -q 'Advanced Micro Devices X86-64' "$pkg/ELF_HEADER.txt"
+          grep -q 'ELF64' "$pkg/ELF_HEADER.txt"
+          ldd "$pkg/lux3d-cli" > "$pkg/RUNTIME_LIBRARIES.txt"
+          if grep -q 'not found' "$pkg/RUNTIME_LIBRARIES.txt"; then
+            echo "Missing shared library" >&2; exit 1
+          fi
+          if grep -Ei 'NEEDED.*(libcuda|libcudart|libcublas|libcurand|libvulkan|libwgpu)' "$pkg/ELF_DYNAMIC.txt"; then
+            echo "Unexpected GPU runtime dependency" >&2; exit 1
+          fi
+          # Target environment measured: glibc 2.41, GLIBCXX 3.4.33,
+          # CXXABI 1.3.15 and GCC 14.0.0 symbol-version ceilings.
+          # This is an upper-bound check, not a local execution guarantee.
+          python3 - "$pkg/ELF_VERSIONS.txt" <<'PY'
+          import re, sys, pathlib
+          text = pathlib.Path(sys.argv[1]).read_text()
+          for family, limit in (("GLIBC", (2, 41)), ("GLIBCXX", (3, 4, 33)),
+                                ("CXXABI", (1, 3, 15)), ("GCC", (14, 0, 0))):
+              versions = [tuple(map(int, x.split("."))) for x in
+                          re.findall(r"\b" + family + r"_(\d+(?:\.\d+)+)\b", text)]
+              if versions:
+                  print(f"{family}: max required {max(versions)}, local bound {limit}")
+                  if max(versions) > limit:
+                      raise SystemExit(f"Incompatible {family} requirement")
+          PY
+          timeout 30s "$pkg/lux3d-cli" --help > "$pkg/CLI_HELP.txt"
+          timeout 30s "$pkg/lux3d-cli" run triposg --help > "$pkg/TRIPOSG_HELP.txt"
+          grep -q -- '--dtype' "$pkg/TRIPOSG_HELP.txt"
+          grep -q -- '--model-path' "$pkg/TRIPOSG_HELP.txt"
+          # Preserve top-level license/notice files from fetched Rust crates.
+          # This is a conservative collection, not a legal compliance guarantee.
+          python3 - "$pkg" <<'PY'
+          import os, sys, pathlib, shutil, hashlib
+          pkg = pathlib.Path(sys.argv[1])
+          home = pathlib.Path(os.environ["CARGO_HOME"])
+          roots = []
+          roots += list(home.glob("registry/src/*/*"))
+          roots += list(home.glob("git/checkouts/*/*"))
+          count = 0
+          for root in sorted(set(roots)):
+              if not root.is_dir():
+                  continue
+              # For git dependencies include nested crate directories.
+              dirs = [root]
+              if "checkouts" in root.parts:
+                  dirs += [p.parent for p in root.rglob("Cargo.toml")
+                           if ".git" not in p.parts]
+              for d in sorted(set(dirs)):
+                  if not d.is_dir():
+                      continue
+                  rel = d.relative_to(home).as_posix()
+                  key = hashlib.sha256(rel.encode()).hexdigest()[:12]
+                  for p in d.iterdir():
+                      if not p.is_file() or p.is_symlink():
+                          continue
+                      if not p.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT")):
+                          continue
+                      target = pkg / "DEPENDENCY_NOTICES" / f"{d.name}-{key}" / p.name
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      shutil.copyfile(p, target)
+                      count += 1
+          print(f"Collected {count} dependency license/notice files")
+          if count == 0:
+              raise SystemExit("No dependency license files found")
+          PY
+          printf '%s\n' \
+            'Unofficial CPU-only build of pinned public Lux3D source.' \
+            'No model weights or personal data included.' \
+            'Only CLI help checked; no inference or 4-GiB runtime proof.' \
+            'Dependency notices collected from fetched crates; not a legal audit.' \
+            > "$pkg/README_BUILD.txt"
+          (
+            cd "$pkg"
+            find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+            sha256sum -c SHA256SUMS > /dev/null
+          )
+          archive="lux3d-c629760-linux-x64-cpu.tar.gz"
+          tar -C "$pkg" -czf "$dest/$archive" .
+          test "$(stat -c%s "$dest/$archive")" -le 104857600
+          (
+            cd "$dest"
+            sha256sum "$archive" > "$archive.sha256"
+            sha256sum -c "$archive.sha256"
+            tar -tzf "$archive" > /dev/null
+          )
+          cp "$pkg/BUILD_PROVENANCE.txt" "$dest/BUILD_PROVENANCE.txt"
+          echo "Archive created. No model or inference used." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload small CPU archive and checksums
+        # actions/upload-artifact v7.0.2 (pinned full commit).
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: lux3d-c629760-linux-x64-cpu
+          path: ${{ runner.temp }}/lux3d-output/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
